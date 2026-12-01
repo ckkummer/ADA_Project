@@ -1,0 +1,932 @@
+---
+title: "Does Heparin Help Anyone? Benefits, Bleeds and Subgroups in the International Stroke Trial"
+subtitle: "Advanced Data Analysis, Fall 2026: Final Project Report"
+author: "Group 21: Clarity Kummer, Fehmeen [surname], Jordan [surname]"
+date: "December 7, 2026"
+output:
+  pdf_document:
+    number_sections: true
+    fig_caption: true
+    toc: false
+fontsize: 11pt
+geometry: margin=1in
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \usepackage{setspace}
+  - \setstretch{1.1}
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+  - \usepackage{array}
+---
+
+```{r knitr-setup, include = FALSE}
+## Reproducibility: knit this file (RStudio "Knit", or rmarkdown::render()) and every
+## number, table and figure below is recomputed from the public data file.
+## Required packages: survival, glmnet, car, ggplot2, knitr, kableExtra, rmarkdown, jsonlite.
+## PDF output needs LaTeX (for example tinytex::install_tinytex()); for HTML instead,
+## run rmarkdown::render("Group21_Heparin_Report.Rmd", "html_document").
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, fig.align = "center",
+                      fig.pos = "H", out.width = "100%", dpi = 300, dev = "pdf")
+options(knitr.kable.NA = "")
+## Tables: booktabs style, held in place, shrunk to the page width if needed (needs kableExtra)
+ktab <- function(x, ..., widths = NULL) {
+  k <- kableExtra::kbl(x, format = "latex", booktabs = TRUE, linesep = "", ...)
+  k <- kableExtra::kable_styling(k, latex_options = c("HOLD_position", "scale_down"), font_size = 9)
+  if (!is.null(widths)) for (i in seq_along(widths)) if (!is.na(widths[i])) k <- kableExtra::column_spec(k, i, width = widths[i])
+  k
+}
+```
+
+```{r setup}
+###############################################################################
+#  Does heparin help anyone?  Group 21, ADA Fall 2026
+#  Starts from the official IST v2 file and recomputes everything in the report.
+###############################################################################
+suppressMessages({ library(survival); library(glmnet); library(car); library(ggplot2); library(knitr) })
+set.seed(2026)
+dir.create("output", showWarnings = FALSE)
+R <- list()   # every number the report quotes is stored here, then saved as JSON
+```
+
+```{r data}
+## ---------------------------------------------------------------------------
+## 0. DATA: official IST v2 file -> analysis data d
+##    The file is Windows-1252 encoded: a plain read.csv silently stops at row 146,
+##    so we read the raw bytes and convert to UTF-8 first.
+## ---------------------------------------------------------------------------
+url <- Sys.getenv("IST_URL", "https://raw.githubusercontent.com/ckkummer/ADA_Project/main/IST_corrected.csv")
+if (file.exists("IST_corrected.csv")) url <- "IST_corrected.csv"    # use a local copy if present
+raw <- read.csv(text = iconv(readLines(url, warn = FALSE, encoding = "bytes"),
+                             from = "CP1252", to = "UTF-8", sub = "?"),
+                na.strings = c("", "NA"))
+stopifnot(nrow(raw) == 19435)
+yes_no <- function(x) ifelse(x == "Y", 1, ifelse(x == "N", 0, NA))   # U (unknown), C (can't assess) -> NA
+keep_codes <- function(x, allowed) ifelse(x %in% allowed, x, NA)
+hep <- ifelse(raw$RXHEP == "H", "M", raw$RXHEP)                        # pilot coded medium dose as H
+occ <- keep_codes(raw$OCCODE, 1:4)                                     # 0 and 9 = six-month status unknown
+d <- data.frame(
+  id = seq_len(nrow(raw)), hospital = raw$HOSPNUM, country = raw$COUNTRY,
+  pilot = as.integer(is.na(raw$RATRIAL)),
+  aspirin = yes_no(raw$RXASP), heparin = as.integer(hep != "N"),
+  heparin_dose = match(hep, c("N", "L", "M")) - 1,
+  age = raw$AGE, female = as.integer(raw$SEX == "F"), sbp = raw$RSBP,
+  af = yes_no(raw$RATRIAL), consciousness = match(raw$RCONSC, c("F", "D", "U")) - 1,
+  hours_to_treatment = raw$RDELAY, on_waking = yes_no(raw$RSLEEP), stroke_type = raw$STYPE,
+  ct_before = yes_no(raw$RCT), infarct_on_ct = yes_no(raw$RVISINF),
+  def_face = yes_no(raw$RDEF1), def_arm = yes_no(raw$RDEF2), def_leg = yes_no(raw$RDEF3),
+  def_dysphasia = yes_no(raw$RDEF4), def_hemianopia = yes_no(raw$RDEF5),
+  def_visuospatial = yes_no(raw$RDEF6), def_brainstem = yes_no(raw$RDEF7), def_other = yes_no(raw$RDEF8),
+  weekday = raw$DAYLOCAL, hour_local = keep_codes(raw$HOURLOCAL, 0:23),
+  heparin_prior_24h = yes_no(raw$RHEP24), aspirin_prior_3d = yes_no(raw$RASP3),
+  dx_ischaemic = yes_no(toupper(raw$DDIAGISC)), dx_haemorrhagic = yes_no(raw$DDIAGHA),
+  dx_indeterminate = yes_no(raw$DDIAGUN), dx_not_stroke = yes_no(raw$DNOSTRK),
+  days_on_trial_drug = raw$ONDRUG, compliant_aspirin = yes_no(raw$CMPLASP),
+  compliant_heparin = yes_no(raw$CMPLHEP), nontrial_antiplatelet = yes_no(raw$DAP),
+  nontrial_sc_heparin = yes_no(raw$DSCH), nontrial_iv_heparin = yes_no(raw$DIVH),
+  dead_14d = raw$ID14, brain_bleed_14d = raw$H14,
+  recurrent_stroke_14d = as.integer(raw$ISC14 == 1 | raw$NK14 == 1),   # trial definition: ischaemic or unknown type
+  recurrent_ischaemic_14d = raw$ISC14,                                  # sensitivity: confirmed ischaemic only
+  any_stroke_14d = raw$STRK14, major_bleed_14d = raw$TRAN14,
+  dead_or_stroke_14d = as.integer(raw$ID14 == 1 | raw$STRK14 == 1),
+  outcome_6mo = occ, dead_or_dependent_6mo = as.integer(occ <= 2),
+  dead_6mo = yes_no(raw$FDEAD),
+  cause_of_death = keep_codes(ifelse(!is.na(raw$FDEADC), raw$FDEADC, raw$DDEADC), 1:8),
+  days_to_death_or_censor = raw$TD, died = raw$DIED,
+  pred_dead_or_dep_6mo = raw$EXPDD
+)
+stopifnot(all(table(d$heparin_dose) == c(9718, 4861, 4856)))
+R$n <- nrow(d); R$countries <- length(unique(d$country)); R$hospitals <- length(unique(d$hospital))
+d$hep_f <- factor(d$heparin_dose, 0:2, c("None", "Low", "Medium"))
+d$arm <- interaction(ifelse(d$aspirin == 1, "Asp", "NoAsp"), d$hep_f, sep = "_")
+R$arm_counts <- as.list(table(d$arm))
+```
+
+```{r balance}
+## ---------------------------------------------------------------------------
+## 1. RANDOMISATION CHECK: baseline balance across the 6 arms, three tests
+## ---------------------------------------------------------------------------
+three_tests <- function(y, g) {
+  ok <- !is.na(y) & !is.na(g); y <- y[ok]; g <- factor(g[ok])
+  fit <- aov(y ~ g)
+  set.seed(1); res <- resid(fit); sh <- shapiro.test(sample(res, min(5000, length(res))))$p.value
+  c(anova = summary(fit)[[1]][1, 5], welch = oneway.test(y ~ g)$p.value,
+    kruskal = kruskal.test(y ~ g)$p.value, normal_p = sh,
+    levene = leveneTest(y ~ g)[1, 3])
+}
+base_vars <- c(age = "Age", sbp = "Systolic BP", hours_to_treatment = "Hours to treatment",
+               pred_dead_or_dep_6mo = "Predicted risk (trialists)")
+bal <- t(sapply(names(base_vars), function(v) three_tests(d[[v]], d$arm)))
+bin_vars <- c(female = "Female", af = "Atrial fibrillation", consciousness = "Not fully alert",
+              ct_before = "CT before entry")
+bal_bin <- sapply(names(bin_vars), function(v) chisq.test(table(d$arm, d[[v]] > 0))$p.value)
+R$balance_cont <- round(bal, 3); R$balance_bin <- round(bal_bin, 3)
+write.csv(round(bal, 4), "output/t1_balance_three_tests.csv")
+```
+
+```{r prognosis}
+## ---------------------------------------------------------------------------
+## 2. EDA: baseline variables across the four six-month outcomes; severity gradients
+## ---------------------------------------------------------------------------
+prog <- t(sapply(names(base_vars), function(v) three_tests(d[[v]], d$outcome_6mo)))
+means_by_outcome <- sapply(names(base_vars), function(v) tapply(d[[v]], d$outcome_6mo, median, na.rm = TRUE))
+R$prognosis_tests <- round(prog, 4); R$prognosis_medians <- round(means_by_outcome, 2)
+write.csv(round(prog, 5), "output/t2_prognosis_three_tests.csv")
+R$dd_by_age <- round(100 * tapply(d$dead_or_dependent_6mo, cut(d$age, c(0, 60, 70, 80, 90, 120)), mean, na.rm = TRUE), 1)
+R$dd_by_consc <- round(100 * tapply(d$dead_or_dependent_6mo, d$consciousness, mean, na.rm = TRUE), 1)
+R$dd_by_delay <- round(100 * tapply(d$dead_or_dependent_6mo, cut(d$hours_to_treatment, c(0, 6, 12, 24, 48)), mean, na.rm = TRUE), 1)
+R$consc_by_delay <- round(100 * tapply(d$consciousness > 0, cut(d$hours_to_treatment, c(0, 6, 12, 24, 48)), mean, na.rm = TRUE), 1)
+R$overall <- c(dead14 = mean(d$dead_14d), dead6 = mean(d$dead_6mo, na.rm = TRUE),
+               deaddep6 = mean(d$dead_or_dependent_6mo, na.rm = TRUE),
+               recovered = mean(d$outcome_6mo == 4, na.rm = TRUE))
+R$median_age <- median(d$age); R$median_delay <- median(d$hours_to_treatment)
+```
+
+```{r main-effects}
+## ---------------------------------------------------------------------------
+## 3. MAIN EFFECTS (factorial: each drug vs its own control, intention to treat)
+## ---------------------------------------------------------------------------
+effect <- function(y, trt) {     # risk in each arm, difference per 1000, risk ratio, 95% CIs
+  y1 <- y[trt == 1]; y0 <- y[trt == 0]; y1 <- y1[!is.na(y1)]; y0 <- y0[!is.na(y0)]
+  p1 <- mean(y1); p0 <- mean(y0); n1 <- length(y1); n0 <- length(y0)
+  rd <- p1 - p0; se_rd <- sqrt(p1 * (1 - p1) / n1 + p0 * (1 - p0) / n0)
+  rr <- p1 / p0; se_lrr <- sqrt((1 - p1) / (n1 * p1) + (1 - p0) / (n0 * p0))
+  c(p_trt = 100 * p1, p_ctl = 100 * p0, per1000 = 1000 * rd,
+    per1000_lo = 1000 * (rd - 1.96 * se_rd), per1000_hi = 1000 * (rd + 1.96 * se_rd),
+    RR = rr, RR_lo = exp(log(rr) - 1.96 * se_lrr), RR_hi = exp(log(rr) + 1.96 * se_lrr),
+    p = 2 * pnorm(-abs(rd / se_rd)))
+}
+outs <- c(recurrent_stroke_14d = "Recurrent stroke", brain_bleed_14d = "Brain bleed",
+          major_bleed_14d = "Major bleed elsewhere", dead_14d = "Death by 14 days",
+          dead_or_dependent_6mo = "Dead or dependent, 6 months")
+main <- do.call(rbind, lapply(c(aspirin = "aspirin", heparin = "heparin"), function(tr)
+  do.call(rbind, lapply(names(outs), function(o)
+    data.frame(drug = tr, outcome = outs[o], t(effect(d[[o]], d[[tr]])))))))
+rownames(main) <- NULL
+write.csv(main, "output/t3_main_effects.csv", row.names = FALSE)
+R$main <- main
+
+# Factorial interaction: is aspirin's effect the same with and without heparin?
+inter_p <- sapply(names(outs), function(o) {
+  f0 <- glm(d[[o]] ~ aspirin + hep_f, data = d, family = binomial)
+  f1 <- glm(d[[o]] ~ aspirin * hep_f, data = d, family = binomial)
+  anova(f0, f1, test = "Chisq")[2, 5] })
+R$factorial_interaction_p <- round(inter_p, 3)
+```
+
+```{r dose}
+## ---------------------------------------------------------------------------
+## 4. DOSE RESPONSE: none vs low vs medium heparin
+## ---------------------------------------------------------------------------
+dose_tab <- sapply(names(outs), function(o) 100 * tapply(d[[o]], d$hep_f, mean, na.rm = TRUE))
+dose_trend <- sapply(names(outs), function(o) {
+  ok <- !is.na(d[[o]]); x <- tapply(d[[o]][ok], d$hep_f[ok], sum); n <- tapply(ok[ok], d$hep_f[ok], length)
+  prop.trend.test(x, n)$p.value })
+pair <- function(o) {        # pairwise dose comparisons, Bonferroni-adjusted (3 tests)
+  pr <- list(c("None", "Low"), c("None", "Medium"), c("Low", "Medium"))
+  p <- sapply(pr, function(k) { s <- d[d$hep_f %in% k, ]; prop.test(table(s$hep_f[!is.na(s[[o]])] == k[2], s[[o]][!is.na(s[[o]])]))$p.value })
+  setNames(p.adjust(p, "bonferroni"), sapply(pr, paste, collapse = " vs "))
+}
+dose_pairs <- t(sapply(names(outs), pair))
+R$dose_rates <- round(dose_tab, 2); R$dose_trend_p <- signif(dose_trend, 3); R$dose_pairs_bonf <- signif(dose_pairs, 3)
+write.csv(round(cbind(t(dose_tab), trend_p = dose_trend, dose_pairs), 5), "output/t4_dose_response.csv")
+```
+
+```{r net-benefit}
+## ---------------------------------------------------------------------------
+## 5. NET BENEFIT per 1000 treated, bootstrap 95% CI (2,000 resamples of patients)
+##    net = recurrent strokes prevented - brain bleeds caused - major bleeds caused
+## ---------------------------------------------------------------------------
+net_fn <- function(s, trt_rows, ctl_rows) {
+  pr <- function(v) mean(s[[v]][trt_rows]) - mean(s[[v]][ctl_rows])
+  1000 * c(prevented = -pr("recurrent_stroke_14d"), bleeds_caused = pr("brain_bleed_14d") + pr("major_bleed_14d"),
+           net = -pr("recurrent_stroke_14d") - pr("brain_bleed_14d") - pr("major_bleed_14d"),
+           deaddep_avoided = -1000 * 0 + -(mean(s$dead_or_dependent_6mo[trt_rows], na.rm = TRUE) - mean(s$dead_or_dependent_6mo[ctl_rows], na.rm = TRUE)))
+}
+boot_net <- function(sub, trt_level, B = 2000) {
+  s <- d[sub, ]; ctl <- which(s$heparin_dose == 0); trt <- which(s$heparin_dose %in% trt_level)
+  est <- net_fn(s, trt, ctl)
+  bs <- replicate(B, net_fn(s, sample(trt, replace = TRUE), sample(ctl, replace = TRUE)))
+  list(est = est, lo = apply(bs, 1, quantile, 0.025), hi = apply(bs, 1, quantile, 0.975),
+       draws = bs["net", ])
+}
+nb <- list(
+  `Low dose, all`       = boot_net(rep(TRUE, nrow(d)), 1),
+  `Medium dose, all`    = boot_net(rep(TRUE, nrow(d)), 2),
+  `Any heparin, AF`     = boot_net(!is.na(d$af) & d$af == 1, 1:2),
+  `Any heparin, no AF`  = boot_net(!is.na(d$af) & d$af == 0, 1:2))
+nb_tab <- do.call(rbind, lapply(names(nb), function(k) data.frame(group = k,
+  t(round(nb[[k]]$est, 1)), net_lo = round(nb[[k]]$lo["net"], 1), net_hi = round(nb[[k]]$hi["net"], 1),
+  dd_lo = round(nb[[k]]$lo["deaddep_avoided"], 1), dd_hi = round(nb[[k]]$hi["deaddep_avoided"], 1))))
+rownames(nb_tab) <- NULL
+R$net_benefit <- nb_tab
+write.csv(nb_tab, "output/t5_net_benefit_bootstrap.csv", row.names = FALSE)
+saveRDS(lapply(nb, `[[`, "draws"), "output/net_draws.rds")
+```
+
+```{r subgroups}
+## ---------------------------------------------------------------------------
+## 6. SUBGROUPS: heparin x subgroup interaction (likelihood ratio test)
+##    Outcome: dead or dependent at 6 months; adjusted for aspirin
+## ---------------------------------------------------------------------------
+d$sg_af    <- factor(d$af, 0:1, c("No AF", "AF"))
+d$sg_age   <- factor(d$age > 80, c(FALSE, TRUE), c("80 or under", "Over 80"))
+d$sg_consc <- factor(d$consciousness > 0, c(FALSE, TRUE), c("Fully alert", "Drowsy/unconscious"))
+d$sg_delay <- factor(d$hours_to_treatment > 12, c(FALSE, TRUE), c("0-12 h", "13-48 h"))
+d$sg_type  <- factor(d$stroke_type, c("TACS", "PACS", "POCS", "LACS"))
+d$sg_sex   <- factor(d$female, 0:1, c("Male", "Female"))
+# CT subgroup among scanned patients only: "no visible infarct" otherwise mixes negative scans with no scan
+d$sg_ct    <- factor(ifelse(!is.na(d$ct_before) & d$ct_before == 1, d$infarct_on_ct, NA), 0:1,
+                     c("Scanned, no visible infarct", "Scanned, visible infarct"))
+d$sg_sbp   <- cut(d$sbp, c(0, 140, 180, 400), c("SBP <=140", "SBP 141-180", "SBP >180"))
+subgroups <- c(sg_af = "Atrial fibrillation", sg_age = "Age", sg_consc = "Consciousness",
+               sg_delay = "Time to treatment", sg_type = "Stroke type", sg_sex = "Sex",
+               sg_ct = "Infarct on CT (scanned)", sg_sbp = "Systolic BP")
+sg_rows <- list(); sg_p <- c()
+for (sg in names(subgroups)) {
+  ok <- !is.na(d[[sg]]) & !is.na(d$dead_or_dependent_6mo)
+  dd <- d[ok, ]; dd$g <- droplevels(dd[[sg]])
+  a <- glm(dead_or_dependent_6mo ~ aspirin + heparin + g, data = dd, family = binomial)
+  b <- glm(dead_or_dependent_6mo ~ aspirin + heparin * g, data = dd, family = binomial)
+  sg_p[sg] <- anova(a, b, test = "Chisq")[2, 5]
+  for (lev in levels(dd$g)) {
+    s <- dd[dd$g == lev, ]
+    m <- glm(dead_or_dependent_6mo ~ aspirin + heparin, data = s, family = binomial)
+    est <- coef(summary(m))["heparin", ]
+    sg_rows[[length(sg_rows) + 1]] <- data.frame(subgroup = subgroups[sg], level = lev, n = nrow(s),
+      OR = exp(est[1]), lo = exp(est[1] - 1.96 * est[2]), hi = exp(est[1] + 1.96 * est[2]),
+      risk_hep = 100 * mean(s$dead_or_dependent_6mo[s$heparin == 1]),
+      risk_none = 100 * mean(s$dead_or_dependent_6mo[s$heparin == 0]))
+  }
+}
+sg_tab <- do.call(rbind, sg_rows); rownames(sg_tab) <- NULL
+sg_ptab <- data.frame(subgroup = subgroups, p_interaction = sg_p,
+                      p_bonferroni = p.adjust(sg_p, "bonferroni"), p_holm = p.adjust(sg_p, "holm"),
+                      p_fdr = p.adjust(sg_p, "BH"))
+R$subgroups <- sg_tab; R$subgroup_p <- sg_ptab
+write.csv(sg_tab, "output/t6_subgroups.csv", row.names = FALSE)
+write.csv(sg_ptab, "output/t6_subgroup_interactions.csv", row.names = FALSE)
+
+# AF: benefit and harm separately
+af_detail <- do.call(rbind, lapply(0:1, function(a) { s <- d[!is.na(d$af) & d$af == a, ]
+  do.call(rbind, lapply(c("recurrent_stroke_14d", "brain_bleed_14d", "major_bleed_14d", "dead_or_dependent_6mo"),
+    function(o) data.frame(af = a, outcome = o, t(effect(s[[o]], s$heparin))))) }))
+R$af_detail <- af_detail
+write.csv(af_detail, "output/t6b_af_detail.csv", row.names = FALSE)
+```
+
+```{r lottery}
+## ---------------------------------------------------------------------------
+## 7. MULTIPLICITY ILLUSTRATION: the same interaction test on 100 splits that cannot matter
+## ---------------------------------------------------------------------------
+lottery <- function(split) {
+  ok <- !is.na(split) & !is.na(d$dead_or_dependent_6mo); dd <- d[ok, ]; dd$g <- split[ok]
+  a <- glm(dead_or_dependent_6mo ~ heparin + g, data = dd, family = binomial)
+  b <- glm(dead_or_dependent_6mo ~ heparin * g, data = dd, family = binomial)
+  anova(a, b, test = "Chisq")[2, 5]
+}
+set.seed(7)
+lot <- c(
+  sapply(1:7, function(k) lottery(as.integer(d$weekday == k))),                       # each weekday vs rest
+  sapply(names(sort(table(d$country), decreasing = TRUE))[1:20],                        # each of top 20 countries vs rest
+         function(cc) lottery(as.integer(d$country == cc))),
+  lottery(d$hospital %% 2), lottery(d$hospital %% 3 == 0), lottery(d$id %% 2),          # arithmetic on ID numbers
+  sapply(1:70, function(k) lottery(rbinom(nrow(d), 1, 0.5))))                           # pure coin flips
+R$lottery_n <- length(lot); R$lottery_sig <- sum(lot < 0.05); R$lottery_sig_bonf <- sum(p.adjust(lot, "bonferroni") < 0.05)
+R$lottery_sig_fdr <- sum(p.adjust(lot, "BH") < 0.05); R$lottery_min_p <- min(lot)
+saveRDS(lot, "output/lottery_p.rds")
+```
+
+```{r risk-fifths}
+## ---------------------------------------------------------------------------
+## 8. RISK-BASED SENSITIVITY: heparin effect by fifth of baseline predicted risk
+## ---------------------------------------------------------------------------
+d$risk5 <- cut(d$pred_dead_or_dep_6mo, quantile(d$pred_dead_or_dep_6mo, 0:5 / 5, na.rm = TRUE),
+               include.lowest = TRUE, labels = paste0("Q", 1:5))
+risk_tab <- do.call(rbind, lapply(levels(d$risk5), function(q) { s <- d[!is.na(d$risk5) & d$risk5 == q, ]
+  data.frame(fifth = q, mean_pred = 100 * mean(s$pred_dead_or_dep_6mo),
+             t(effect(s$dead_or_dependent_6mo, s$heparin)[c("p_trt", "p_ctl", "per1000", "per1000_lo", "per1000_hi")]),
+             bleed_per1000 = 1000 * (mean(s$brain_bleed_14d[s$heparin == 1]) - mean(s$brain_bleed_14d[s$heparin == 0]))) }))
+dd <- d[!is.na(d$risk5) & !is.na(d$dead_or_dependent_6mo), ]
+R$risk_interaction_p <- anova(glm(dead_or_dependent_6mo ~ aspirin + heparin + risk5, data = dd, family = binomial),
+                              glm(dead_or_dependent_6mo ~ aspirin + heparin * risk5, data = dd, family = binomial), test = "Chisq")[2, 5]
+R$risk_tab <- risk_tab
+write.csv(risk_tab, "output/t7_risk_fifths.csv", row.names = FALSE)
+```
+
+```{r lasso}
+## ---------------------------------------------------------------------------
+## 9. PROGNOSTIC MODEL: LASSO logistic for dead/dependent at 6 months
+##    Train on 70% of hospitals, test on the other 30% (no hospital in both)
+## ---------------------------------------------------------------------------
+pred_vars <- c("age", "female", "sbp", "af", "consciousness", "hours_to_treatment", "on_waking",
+               "ct_before", "infarct_on_ct", "def_face", "def_arm", "def_leg", "def_dysphasia",
+               "def_hemianopia", "def_visuospatial", "def_brainstem", "def_other",
+               "heparin_prior_24h", "aspirin_prior_3d", "aspirin", "heparin")
+m <- d[!is.na(d$dead_or_dependent_6mo), c("dead_or_dependent_6mo", "hospital", "stroke_type", "pred_dead_or_dep_6mo", pred_vars)]
+# missing deficits ("can't assess") get their own indicator, then 0; AF missing (pilot) -> indicator
+for (v in pred_vars) if (anyNA(m[[v]])) { m[[paste0(v, "_missing")]] <- as.integer(is.na(m[[v]])); m[[v]][is.na(m[[v]])] <- 0 }
+m$sbp_sq <- ((m$sbp - 160) / 10)^2; m$age_sq <- ((m$age - 72) / 10)^2
+X <- model.matrix(~ . - dead_or_dependent_6mo - hospital - pred_dead_or_dep_6mo, data = m)[, -1]
+y <- m$dead_or_dependent_6mo
+hosp <- unique(m$hospital); test_h <- sample(hosp, round(0.3 * length(hosp)))
+te <- m$hospital %in% test_h; tr <- !te
+auc <- function(p, y) { r <- rank(p); n1 <- sum(y == 1); n0 <- sum(y == 0); (sum(r[y == 1]) - n1 * (n1 + 1) / 2) / (n1 * n0) }
+cvfit <- cv.glmnet(X[tr, ], y[tr], family = "binomial", alpha = 1, type.measure = "auc", nfolds = 10)
+p_lasso <- as.numeric(predict(cvfit, X[te, ], s = "lambda.1se", type = "response"))
+full_glm <- glm(y[tr] ~ X[tr, ], family = binomial)
+p_glm <- as.numeric(plogis(cbind(1, X[te, ]) %*% ifelse(is.na(coef(full_glm)), 0, coef(full_glm))))
+age_only <- glm(dead_or_dependent_6mo ~ age, data = m[tr, ], family = binomial)
+p_age <- predict(age_only, m[te, ], type = "response")
+cf <- coef(cvfit, s = "lambda.1se"); cf <- cf[-1, 1]
+R$lasso <- list(n_train = sum(tr), n_test = sum(te), n_hosp_test = length(test_h), n_inputs = ncol(X),
+                n_kept = sum(cf != 0), dropped = names(cf)[cf == 0],
+                auc_lasso = auc(p_lasso, y[te]), auc_glm = auc(p_glm, y[te]), auc_age = auc(p_age, y[te]),
+                auc_trialists = auc(m$pred_dead_or_dep_6mo[te], y[te]),
+                lambda_1se = cvfit$lambda.1se, lambda_min = cvfit$lambda.min)
+coef_tab <- data.frame(variable = names(cf), coef = as.numeric(cf), odds_ratio = exp(as.numeric(cf)))
+coef_tab <- coef_tab[order(-abs(coef_tab$coef)), ]
+write.csv(coef_tab, "output/t8_lasso_coefficients.csv", row.names = FALSE)
+# calibration by decile on the test hospitals
+dec <- cut(p_lasso, quantile(p_lasso, 0:10 / 10), include.lowest = TRUE)
+calib <- data.frame(pred = tapply(p_lasso, dec, mean), obs = tapply(y[te], dec, mean))
+R$calibration <- round(calib, 3)
+```
+
+```{r robustness}
+## ---------------------------------------------------------------------------
+## 10. SENSITIVITY: the heparin comparison under different patient sets
+## ---------------------------------------------------------------------------
+rob <- function(label, s) data.frame(analysis = label, n = nrow(s),
+  t(sapply(c(recurrent_stroke_14d = "recurrent_stroke_14d", brain_bleed_14d = "brain_bleed_14d",
+             dead_or_dependent_6mo = "dead_or_dependent_6mo"), function(o) effect(s[[o]], s$heparin)["RR"])))
+adj <- glm(dead_or_dependent_6mo ~ heparin + aspirin + age + I(age^2) + female + consciousness + af_f + sbp +
+             hours_to_treatment + stroke_type, data = transform(d, af_f = factor(ifelse(is.na(af), "unk", af))), family = binomial)
+rob_tab <- rbind(
+  rob("Intention to treat (all patients)", d),
+  rob("Ischaemic stroke confirmed", d[!is.na(d$dx_ischaemic) & d$dx_ischaemic == 1, ]),
+  rob("Main phase only (no pilot)", d[d$pilot == 0, ]),
+  rob("Per protocol: compliant, no non-trial heparin", d[!is.na(d$compliant_heparin) & d$compliant_heparin == 1 &
+        (is.na(d$nontrial_sc_heparin) | d$nontrial_sc_heparin == 0) & (is.na(d$nontrial_iv_heparin) | d$nontrial_iv_heparin == 0), ]),
+  rob("CT before randomisation", d[d$ct_before == 1, ]))
+R$robustness <- rob_tab
+R$adjusted_OR_heparin <- exp(c(coef(adj)["heparin"], confint.default(adj)["heparin", ]))
+write.csv(rob_tab, "output/t9_robustness.csv", row.names = FALSE)
+```
+
+```{r survival}
+## ---------------------------------------------------------------------------
+## 11. SURVIVAL: time to death by heparin dose (Kaplan-Meier, log-rank, Cox)
+##     time = TD (days from randomisation to death or last follow-up),
+##     event = DIED; survivors are right censored at their last follow-up.
+## ---------------------------------------------------------------------------
+cox <- coxph(Surv(days_to_death_or_censor, died) ~ hep_f + aspirin + age + consciousness, data = d)
+R$cox <- round(summary(cox)$conf.int[1:3, c(1, 3, 4)], 3); R$cox_p <- signif(summary(cox)$coefficients[1:3, 5], 3)
+
+sv <- d[!is.na(d$days_to_death_or_censor), ]
+R$surv <- list(n = nrow(sv), deaths = sum(sv$died), censored = sum(sv$died == 0),
+               missing_time = sum(is.na(d$days_to_death_or_censor)),
+               cens_time_q = quantile(sv$days_to_death_or_censor[sv$died == 0], c(0.05, 0.25, 0.5, 0.75, 0.95)))
+km_fit <- survfit(Surv(days_to_death_or_censor, died) ~ hep_f, data = sv)
+km_sum <- summary(km_fit, times = c(14, 180))
+R$km_table <- data.frame(dose = sub("hep_f=", "", km_sum$strata), day = km_sum$time,
+                         surv = 100 * km_sum$surv, lo = 100 * km_sum$lower, hi = 100 * km_sum$upper,
+                         se = 100 * km_sum$std.err)
+# Log-rank tests (Lecture 9): all three doses, and medium vs none
+lr3 <- survdiff(Surv(days_to_death_or_censor, died) ~ hep_f, data = sv)
+lr2 <- survdiff(Surv(days_to_death_or_censor, died) ~ hep_f, data = droplevels(sv[sv$hep_f != "Low", ]))
+R$logrank_p3 <- pchisq(lr3$chisq, 2, lower.tail = FALSE); R$logrank_p_med <- pchisq(lr2$chisq, 1, lower.tail = FALSE)
+# Proportional hazards check (Schoenfeld residuals)
+zph <- cox.zph(cox); R$zph <- zph$table
+# PH fails for heparin, so estimate the hazard ratio separately in days 0-14 (on treatment)
+# and days 15-180 (after treatment). This split was chosen after seeing the PH check.
+sv$t_split <- pmax(sv$days_to_death_or_censor, 0.5)
+sp <- survSplit(Surv(t_split, died) ~ hep_f + aspirin + age + consciousness, data = sv, cut = c(14, 180), episode = "period")
+sp <- sp[sp$period <= 2, ]                       # after 180 days follow-up is sparse (administrative censoring)
+sp$low <- as.integer(sp$hep_f == "Low"); sp$med <- as.integer(sp$hep_f == "Medium")
+cox_pw <- coxph(Surv(tstart, t_split, died) ~ low:strata(period) + med:strata(period) + aspirin + age + consciousness, data = sp)
+pw <- summary(cox_pw)
+rows <- grep("low|med", rownames(pw$conf.int))
+R$cox_piecewise <- data.frame(term = rownames(pw$conf.int)[rows], HR = pw$conf.int[rows, 1],
+                              lo = pw$conf.int[rows, 3], hi = pw$conf.int[rows, 4], p = pw$coefficients[rows, 5])
+cod_lab <- c("Initial stroke", "Recurrent ischaemic", "Recurrent haemorrhagic", "Pneumonia",
+             "Coronary heart disease", "Pulmonary embolism", "Other vascular", "Non-vascular")
+R$cause_of_death <- table(factor(d$cause_of_death, 1:8, cod_lab), d$hep_f)
+```
+
+```{r country}
+## ---------------------------------------------------------------------------
+## 12. COUNTRY (descriptive, appendix only): observed vs case-mix predicted outcome
+## ---------------------------------------------------------------------------
+top <- names(sort(table(d$country), decreasing = TRUE))[1:12]
+ctry <- do.call(rbind, lapply(top, function(cc) { s <- d[d$country == cc, ]
+  data.frame(country = cc, n = nrow(s), dead6 = 100 * mean(s$dead_6mo, na.rm = TRUE),
+             deaddep6 = 100 * mean(s$dead_or_dependent_6mo, na.rm = TRUE),
+             predicted = 100 * mean(s$pred_dead_or_dep_6mo, na.rm = TRUE)) }))
+ctry$excess <- ctry$deaddep6 - ctry$predicted
+R$country <- ctry
+write.csv(ctry, "output/t10_country.csv", row.names = FALSE)
+writeLines(jsonlite::toJSON(R, auto_unbox = TRUE, digits = 6, pretty = TRUE, force = TRUE), "output/results.json")
+```
+
+```{r smd}
+## ---------------------------------------------------------------------------
+## 13. BALANCE AS EFFECT SIZE: largest standardized mean difference between any two arms
+##     (preferred to p-values for describing balance in a randomised trial)
+## ---------------------------------------------------------------------------
+smd_pair <- function(x, g) {
+  m <- tapply(x, g, mean, na.rm = TRUE); v <- tapply(x, g, var, na.rm = TRUE)
+  cmb <- combn(names(m), 2)
+  max(apply(cmb, 2, function(k) abs(m[k[1]] - m[k[2]]) / sqrt((v[k[1]] + v[k[2]]) / 2)))
+}
+bal_vars <- list(`Age (years)` = d$age, `Systolic BP (mmHg)` = d$sbp, `Hours to randomisation` = d$hours_to_treatment,
+                 `Predicted risk (%)` = 100 * d$pred_dead_or_dep_6mo, `Female (%)` = 100 * d$female,
+                 `Atrial fibrillation (%)` = 100 * d$af, `Drowsy or unconscious (%)` = 100 * (d$consciousness > 0),
+                 `CT before randomisation (%)` = 100 * d$ct_before)
+smd_tab <- data.frame(variable = names(bal_vars),
+  lowest = sapply(bal_vars, function(x) min(tapply(x, d$arm, mean, na.rm = TRUE))),
+  highest = sapply(bal_vars, function(x) max(tapply(x, d$arm, mean, na.rm = TRUE))),
+  max_smd = sapply(bal_vars, smd_pair, g = d$arm))
+R$smd <- smd_tab
+```
+
+```{r net-weighted}
+## ---------------------------------------------------------------------------
+## 14. NET BENEFIT WITH UNEQUAL WEIGHTS: not all events are equally bad
+##     net = recurrent strokes prevented - w_brain * extra brain bleeds - w_major * extra major bleeds
+##     equal: 1, 1;  brain bleeds 1.5x, other bleeds 0 (the convention of Singer et al. 2009);
+##     severe: brain bleeds 2x, other bleeds 0.5x.  Bootstrap 95% intervals, 2,000 resamples.
+## ---------------------------------------------------------------------------
+net_w <- function(s, trt, ctl, wh, wm, stroke = "recurrent_stroke_14d") {
+  pr <- function(v) mean(s[[v]][trt]) - mean(s[[v]][ctl])
+  1000 * (-pr(stroke) - wh * pr("brain_bleed_14d") - wm * pr("major_bleed_14d"))
+}
+schemes <- list(`Equal weights` = c(1, 1), `Brain bleed 1.5x, other bleeds 0` = c(1.5, 0),
+                `Brain bleed 2x, other bleeds 0.5x` = c(2, 0.5))
+set.seed(11)
+nb_groups <- list(`Low dose` = list(rep(TRUE, nrow(d)), 1), `Medium dose` = list(rep(TRUE, nrow(d)), 2),
+                  `AF, any dose` = list(!is.na(d$af) & d$af == 1, 1:2), `No AF, any dose` = list(!is.na(d$af) & d$af == 0, 1:2))
+nbw <- do.call(rbind, lapply(names(nb_groups), function(gn) {
+  s <- d[nb_groups[[gn]][[1]], ]; ctl <- which(s$heparin_dose == 0); trt <- which(s$heparin_dose %in% nb_groups[[gn]][[2]])
+  bs <- replicate(2000, { t2 <- sample(trt, replace = TRUE); c2 <- sample(ctl, replace = TRUE)
+                          sapply(schemes, function(w) net_w(s, t2, c2, w[1], w[2])) })
+  do.call(rbind, lapply(names(schemes), function(k) data.frame(group = gn, scheme = k,
+    est = net_w(s, trt, ctl, schemes[[k]][1], schemes[[k]][2]),
+    lo = unname(quantile(bs[k, ], 0.025)), hi = unname(quantile(bs[k, ], 0.975)))))
+}))
+R$net_weighted <- nbw
+## How bad was each kind of event? Six-month outcome among patients who had it
+ev <- c(recurrent_stroke_14d = "Recurrent stroke", brain_bleed_14d = "Brain bleed",
+        major_bleed_14d = "Major bleed elsewhere")
+ev_sev <- data.frame(event = ev, n = sapply(names(ev), function(v) sum(d[[v]] == 1)),
+  dead6 = sapply(names(ev), function(v) 100 * mean(d$dead_6mo[d[[v]] == 1], na.rm = TRUE)),
+  deaddep6 = sapply(names(ev), function(v) 100 * mean(d$dead_or_dependent_6mo[d[[v]] == 1], na.rm = TRUE)))
+R$event_severity <- ev_sev
+## Sensitivity: recurrent stroke counted as confirmed ischaemic only (ISC14), equal weights
+set.seed(12)
+nb_isc <- do.call(rbind, lapply(names(nb_groups), function(gn) {
+  s <- d[nb_groups[[gn]][[1]], ]; ctl <- which(s$heparin_dose == 0); trt <- which(s$heparin_dose %in% nb_groups[[gn]][[2]])
+  bs <- replicate(2000, net_w(s, sample(trt, replace = TRUE), sample(ctl, replace = TRUE), 1, 1, "recurrent_ischaemic_14d"))
+  data.frame(group = gn, est = net_w(s, trt, ctl, 1, 1, "recurrent_ischaemic_14d"),
+             lo = unname(quantile(bs, 0.025)), hi = unname(quantile(bs, 0.975)))
+}))
+isc_eff <- effect(d$recurrent_ischaemic_14d, d$heparin)
+R$net_ischaemic_only <- nb_isc; R$ischaemic_only_effect <- isc_eff
+writeLines(jsonlite::toJSON(R, auto_unbox = TRUE, digits = 6, pretty = TRUE, force = TRUE), "output/results.json")
+```
+
+```{r helpers}
+## Formatting helpers for numbers quoted in the text, and a plain theme for figures
+f1 <- function(x) { x <- round(x, 1); x[x == 0] <- 0; formatC(x, format = "f", digits = 1) }   # no "-0.0"
+f2 <- function(x) formatC(x, format = "f", digits = 2)
+f3 <- function(x) formatC(x, format = "f", digits = 3)
+fp <- function(p) ifelse(p < 0.001, "< 0.001", paste0("= ", formatC(p, format = "f", digits = 3)))
+big <- function(x) format(x, big.mark = ",")
+ci <- function(est, lo, hi, f = f2) paste0(f(est), " (95% CI ", f(lo), " to ", f(hi), ")")
+hm <- subset(R$main, drug == "heparin"); am <- subset(R$main, drug == "aspirin")
+h <- function(o) hm[hm$outcome == o, ]; a <- function(o) am[am$outcome == o, ]
+BLUE <- "#2F6DB0"; ORANGE <- "#D26A2C"; ORANGE_L <- "#EBA77A"; GRAY <- "#9AA0A8"; INK <- "#16223A"; SOFT <- "#525C6B"
+theme_rep <- function(base = 10) theme_minimal(base_size = base) +
+  theme(panel.grid.minor = element_blank(), legend.position = "top", legend.justification = "left",
+        legend.title = element_blank(), strip.text = element_text(face = "bold", hjust = 0),
+        axis.text = element_text(colour = SOFT), axis.title = element_text(colour = SOFT))
+nw <- function(g, k = "Equal weights") nbw[nbw$group == g & nbw$scheme == k, ]
+pw <- R$cox_piecewise; pwr <- function(k) pw[k, ]   # rows: low 0-14, low 15-180, med 0-14, med 15-180
+pw <- pw[order(grepl("med", pw$term), grepl("period=2", pw$term)), ]
+```
+
+# Summary {-}
+
+```{r summary-numbers}
+dd6 <- h("Dead or dependent, 6 months"); rs <- h("Recurrent stroke")
+```
+
+Heparin did not change the trial's primary outcome. Six months after randomisation, `r f1(dd6$p_trt)`% of patients allocated heparin and `r f1(dd6$p_ctl)`% of controls were dead or dependent: a difference of `r f1(dd6$per1000)` per 1,000 patients (95% CI `r f1(dd6$per1000_lo)` to `r f1(dd6$per1000_hi)`). Within 14 days heparin prevented about `r round(-rs$per1000)` recurrent strokes per 1,000 but caused about `r round(h("Brain bleed")$per1000 + h("Major bleed elsewhere")$per1000)` serious bleeds, and bleeding rose steeply with dose. Counting strokes prevented minus bleeds caused, medium dose produced a net excess of harmful events under every weighting we tried; low dose was close to neutral. Across eight patient characteristics, including atrial fibrillation, we found no subgroup in which heparin clearly helped, and a test on 100 meaningless patient splits showed that our one nominal subgroup signal is the size chance produces. In short, the data give no evidence that heparin helps, overall, at either dose or in any group we examined.
+
+# Objective
+
+Heparin thins the blood. After an ischaemic stroke it could prevent a second clot, but it could also cause bleeding into the damaged brain or elsewhere. The International Stroke Trial (IST) randomised `r big(R$n)` patients to test this, and reported in 1997 that heparin gave no overall benefit [3]. A null average can hide groups who benefit, so our project asks a sharper question: **is there any evidence that heparin helps, overall, at either dose, or in any identifiable group of patients?**
+
+**Primary estimand.** The intention-to-treat effect of allocation to subcutaneous heparin (low or medium dose) versus no heparin on the probability of being dead or dependent six months after randomisation, in patients randomised within 48 hours of a suspected acute ischaemic stroke, averaged over the aspirin allocation. We report it as a risk ratio (RR) and a risk difference per 1,000 patients.
+
+**Secondary estimands.** (i) Effects on 14-day events (recurrent stroke, brain bleed, major bleed elsewhere, death); (ii) how these depend on dose; (iii) net clinical benefit, defined as recurrent strokes prevented minus bleeds caused per 1,000 treated; (iv) heparin-by-subgroup interactions, as odds ratios; (v) the hazard ratio for death over follow-up. We also built a prognostic model to ask whether treatment matters for predicting outcome.
+
+# Materials and methods
+
+## Data source and structure
+
+**Data source.** IST database version 2 (Sandercock, Niewada and Czlonkowska, 2011), University of Edinburgh DataShare, doi:10.7488/ds/104, released under the Open Data Commons Attribution licence [1, 2]. The file `IST_corrected.csv` has one row per patient and 112 variables. Our code reads it from the group's public GitHub repository, so the analysis can be rerun from scratch (Appendix E).
+
+**Cohort and design.** All `r big(R$n)` randomised patients from `r R$hospitals` hospitals in `r R$countries` countries, recruited 1991 to 1996. The trial used a 2 by 3 factorial design: each patient was allocated to aspirin 300 mg daily or no aspirin, and independently to heparin 5,000 IU twice daily (low), 12,500 IU twice daily (medium) or no heparin, for 14 days. Because the two treatments were randomised independently, each drug can be compared with its own control using every patient, provided the two do not interact. We tested this (Section 3.2.1).
+
+**Variables.** Treatments: aspirin (0/1), heparin dose (none, low, medium). Baseline: age (median `r R$median_age`), sex, systolic blood pressure, atrial fibrillation (AF), level of consciousness, hours from stroke to randomisation (median `r R$median_delay`), stroke subtype, CT scan before randomisation and visible infarct, eight neurological deficits, and prior aspirin or heparin use. The trialists' predicted probability of death or dependency (`EXPDD`) summarises baseline risk. Outcomes: 14-day events as above; six-month status (dead, dependent, not recovered, recovered); time to death. Recurrent stroke follows the trial's own definition: a recurrent stroke that was ischaemic or of unknown type (`ISC14` or `NK14`), since many recurrences were never scanned. A recurrent haemorrhagic stroke is counted as a brain bleed (`H14`), and a major bleed elsewhere is `TRAN14`. Counting only recurrences confirmed as ischaemic is a sensitivity analysis (Section 3.3).
+
+**Cleaning.** (1) The file is Windows-1252 encoded and a plain `read.csv` silently stops at row 146, so we convert it to UTF-8 first. (2) The pilot phase coded the medium heparin dose as `H`, which we recode to medium. (3) Six-month codes 0 and 9 mean "unknown" and are set to missing. (4) Yes/No fields become 1/0, with "unknown" and "can't assess" set to missing. (5) AF was not recorded for the `r sum(d$pilot)` pilot patients and is left missing. Six-month status is known for `r big(sum(!is.na(d$dead_or_dependent_6mo)))` patients (`r f1(100 * mean(!is.na(d$dead_or_dependent_6mo)))`%); analyses of that outcome use the patients with known status.
+
+**Censoring.** For survival analysis, time runs from randomisation to death or last follow-up (`TD`, in days) and the event indicator is `DIED`. Of `r big(R$surv$n)` patients with a follow-up time, `r big(R$surv$deaths)` died and `r big(R$surv$censored)` were right censored. Censoring was mostly administrative, at the planned six-month follow-up: the median censoring time was `r round(R$surv$cens_time_q[["50%"]])` days (middle half `r round(R$surv$cens_time_q[["25%"]])` to `r round(R$surv$cens_time_q[["75%"]])` days). We therefore assume censoring is independent of the time to death, and we read survival curves up to 180 days, where most patients are still followed.
+
+## Analysis methods
+
+Table 1 lists each question, the method we used and where it comes from in the course. All tests are two-sided at the 5% level; where we ran families of tests we report multiplicity-adjusted p-values.
+
+```{r methods-table}
+mt <- data.frame(
+  Question = c("Did randomisation balance the arms?", "What predicts a poor outcome?",
+               "Overall effect of each drug", "Do the two drugs interact?", "Does the effect depend on dose?",
+               "Benefit minus harm", "Does any subgroup benefit?", "How often does chance alone find a subgroup?",
+               "Does heparin change time to death?", "Prognostic model", "Sensitivity analyses"),
+  Method = c("Standardized mean differences between arms (ANOVA, Welch, Kruskal-Wallis in Appendix A)",
+             "Same three tests across six-month outcome groups; descriptive rates",
+             "Risk ratio and risk difference with 95% CI; two-proportion z-test",
+             "Logistic regression, likelihood ratio test for aspirin x heparin",
+             "Cochran-Armitage trend test; pairwise tests with Bonferroni",
+             "Risk differences combined with equal and unequal event weights; bootstrap 95% intervals",
+             "Heparin odds ratio (95% CI) within each subgroup; logistic interaction, likelihood ratio test; Holm adjustment",
+             "The same interaction test on 100 meaningless splits",
+             "Kaplan-Meier; log-rank test; Cox model; cox.zph proportional hazards check",
+             "LASSO logistic regression (prediction only), 10-fold cross-validation, AUC on held-out hospitals",
+             "Risk ratios in restricted patient sets; effect by fifth of baseline risk; narrower recurrent stroke definition"),
+  Course = c("Lectures 1, 5", "Lecture 5", "Lectures 2, 3", "Lecture 7", "Lectures 2, 3", "Lecture 1 (resampling)",
+             "Lecture 7", "Lectures 1, 5 (multiplicity)", "Lecture 9", "Lectures 4, 7", "Lectures 2, 7"))
+ktab(mt, caption = "Questions, methods and the course material they draw on.", widths = c("4.3cm", "8.6cm", "2.6cm"))
+```
+
+# Results
+
+## Descriptive analysis
+
+### Randomisation produced comparable arms
+
+In a randomised trial any baseline difference between arms is due to chance by construction, so we describe balance by its size rather than by significance tests [8]. For each baseline variable, Table 2 gives the lowest and highest arm mean (or percentage) and the largest standardized mean difference (SMD) between any two of the six arms: the difference in means divided by the pooled standard deviation. The largest SMD was `r f3(max(smd_tab$max_smd))`, well below the conventional 0.1 threshold for a meaningful imbalance. The arms were comparable, so differences in outcome can be attributed to the treatments. For completeness, Appendix A gives ANOVA, Welch and Kruskal-Wallis comparisons with their assumption checks; they lead to the same conclusion.
+
+```{r tab-balance}
+bt <- data.frame(Variable = smd_tab$variable, `Lowest arm` = f1(smd_tab$lowest), `Highest arm` = f1(smd_tab$highest),
+                 `Largest SMD` = f3(smd_tab$max_smd), check.names = FALSE)
+ktab(bt, row.names = FALSE, align = "lrrr",
+      caption = "Baseline balance across the six arms: range of arm means (or percentages) and the largest standardized mean difference between any two arms.")
+```
+
+### Severity dominates outcome, and confounds observational comparisons
+
+Overall, `r f1(100 * R$overall[["deaddep6"]])`% of patients were dead or dependent at six months. The proportion rose from `r f1(R$dd_by_age[1])`% in patients aged 60 or under to `r f1(R$dd_by_age[5])`% in those over 90, and from `r f1(R$dd_by_consc[1])`% in fully alert patients to `r f1(R$dd_by_consc[3])`% in unconscious patients (Figure 1). Patients randomised within 6 hours did worse (`r f1(R$dd_by_delay[1])`%) than those randomised at 24 to 48 hours (`r f1(R$dd_by_delay[4])`%), but they were also sicker: `r f1(R$consc_by_delay[1])`% versus `r f1(R$consc_by_delay[4])`% were drowsy or unconscious at entry. This is confounding by severity, and it is why we base treatment conclusions only on the randomised comparisons.
+
+```{r fig-severity, fig.width = 7.5, fig.height = 2.8, fig.cap = "Dead or dependent at six months by age and by level of consciousness at entry."}
+g1 <- rbind(data.frame(panel = "By age", x = c("60 or under", "61-70", "71-80", "81-90", "Over 90"), y = R$dd_by_age),
+            data.frame(panel = "By consciousness at entry", x = c("Fully alert", "Drowsy", "Unconscious"), y = R$dd_by_consc))
+g1$x <- factor(g1$x, unique(g1$x))
+ggplot(g1, aes(x, y)) + geom_col(fill = INK, width = 0.62) +
+  geom_text(aes(label = paste0(round(y), "%")), vjust = -0.4, size = 3, colour = INK) +
+  facet_wrap(~panel, scales = "free_x") + scale_y_continuous(limits = c(0, 108), labels = function(v) paste0(v, "%")) +
+  labs(x = NULL, y = "Dead or dependent") + theme_rep() + theme(panel.grid.major.x = element_blank())
+```
+
+## Main findings
+
+### Heparin prevents recurrent strokes and causes bleeds, with no effect on the primary outcome
+
+Heparin reduced recurrent stroke within 14 days (`r f2(h("Recurrent stroke")$p_trt)`% versus `r f2(h("Recurrent stroke")$p_ctl)`%; RR `r ci(h("Recurrent stroke")$RR, h("Recurrent stroke")$RR_lo, h("Recurrent stroke")$RR_hi)`) but roughly tripled brain bleeds (RR `r ci(h("Brain bleed")$RR, h("Brain bleed")$RR_lo, h("Brain bleed")$RR_hi)`) and major bleeds elsewhere (RR `r ci(h("Major bleed elsewhere")$RR, h("Major bleed elsewhere")$RR_lo, h("Major bleed elsewhere")$RR_hi)`) (Table 3, Figure 2). For the primary outcome, `r f1(h("Dead or dependent, 6 months")$p_trt)`% of heparin patients and `r f1(h("Dead or dependent, 6 months")$p_ctl)`% of controls were dead or dependent at six months: RR `r ci(h("Dead or dependent, 6 months")$RR, h("Dead or dependent, 6 months")$RR_lo, h("Dead or dependent, 6 months")$RR_hi)`, a difference of `r f1(h("Dead or dependent, 6 months")$per1000)` per 1,000 (95% CI `r f1(h("Dead or dependent, 6 months")$per1000_lo)` to `r f1(h("Dead or dependent, 6 months")$per1000_hi)`). The interval is narrow: it is consistent with no effect and rules out an average benefit larger than about `r round(-h("Dead or dependent, 6 months")$per1000_lo)` fewer dead or dependent patients per 1,000 treated. The 14-day recurrent stroke rates match those published by the trialists (2.9% versus 3.8%) [3], which confirms that our endpoint definitions and data pipeline reproduce the original analysis.
+
+For comparison, aspirin also reduced recurrent stroke (RR `r ci(a("Recurrent stroke")$RR, a("Recurrent stroke")$RR_lo, a("Recurrent stroke")$RR_hi)`) with a smaller bleeding cost; its six-month effect was `r f1(a("Dead or dependent, 6 months")$p_trt)`% versus `r f1(a("Dead or dependent, 6 months")$p_ctl)`% (p `r fp(a("Dead or dependent, 6 months")$p)`), again reproducing the published result [3]. Likelihood ratio tests for an aspirin by heparin interaction gave p-values from `r f2(min(R$factorial_interaction_p))` to `r f2(max(R$factorial_interaction_p))` across the five outcomes, supporting the separate analysis of each drug.
+
+```{r tab-main}
+tm <- hm
+tm <- data.frame(Outcome = tm$outcome, `Heparin %` = f2(tm$p_trt), `No heparin %` = f2(tm$p_ctl),
+                 `Difference per 1,000 (95% CI)` = paste0(f1(tm$per1000), " (", f1(tm$per1000_lo), ", ", f1(tm$per1000_hi), ")"),
+                 `Risk ratio (95% CI)` = paste0(f2(tm$RR), " (", f2(tm$RR_lo), ", ", f2(tm$RR_hi), ")"),
+                 p = ifelse(tm$p < 0.001, "< 0.001", f3(tm$p)), check.names = FALSE)
+ktab(tm, row.names = FALSE, align = "lrrrrr",
+      caption = "Effect of heparin (low or medium) versus no heparin, intention to treat.")
+```
+
+```{r fig-main, fig.width = 7, fig.height = 3, fig.cap = "Risk ratios (95\\% CI, log scale) for aspirin and heparin versus their controls."}
+mm <- R$main; mm$drug <- factor(ifelse(mm$drug == "aspirin", "Aspirin", "Heparin"), c("Aspirin", "Heparin"))
+mm$outcome <- factor(mm$outcome, rev(unique(mm$outcome)))
+ggplot(mm, aes(RR, outcome, colour = drug)) + geom_vline(xintercept = 1, colour = SOFT, linetype = 2) +
+  geom_errorbarh(aes(xmin = RR_lo, xmax = RR_hi), height = 0, linewidth = 0.8, position = position_dodge(0.55)) +
+  geom_point(size = 2.2, position = position_dodge(0.55)) +
+  scale_colour_manual(values = c(Aspirin = BLUE, Heparin = ORANGE)) +
+  scale_x_log10(breaks = c(0.5, 0.75, 1, 1.5, 2, 3, 5)) +
+  labs(x = "Risk ratio versus no drug (log scale)", y = NULL) + theme_rep() + theme(panel.grid.major.y = element_blank())
+```
+
+### Bleeding rises clearly with dose
+
+Brain bleeds rose from `r f1(dose_tab["None", "brain_bleed_14d"])`% with no heparin to `r f1(dose_tab["Low", "brain_bleed_14d"])`% on low dose and `r f1(dose_tab["Medium", "brain_bleed_14d"])`% on medium dose, and major bleeds elsewhere from `r f1(dose_tab["None", "major_bleed_14d"])`% to `r f1(dose_tab["Medium", "major_bleed_14d"])`% (Cochran-Armitage trend tests, both p < 0.001; Figure 3). Recurrent stroke was lowest on low dose (`r f1(dose_tab["Low", "recurrent_stroke_14d"])`% versus `r f1(dose_tab["None", "recurrent_stroke_14d"])`% with none, Bonferroni-adjusted p `r fp(dose_pairs["recurrent_stroke_14d", "None vs Low"])`). On medium dose it was `r f1(dose_tab["Medium", "recurrent_stroke_14d"])`%, not clearly different from none (adjusted p `r fp(dose_pairs["recurrent_stroke_14d", "None vs Medium"])`), but also not clearly different from low dose (adjusted p `r fp(dose_pairs["recurrent_stroke_14d", "Low vs Medium"])`). So the data do not show that the higher dose prevents fewer strokes; the dose finding that is clear is the rise in bleeding. The six-month outcome did not vary with dose (`r f1(dose_tab["None", "dead_or_dependent_6mo"])`%, `r f1(dose_tab["Low", "dead_or_dependent_6mo"])`%, `r f1(dose_tab["Medium", "dead_or_dependent_6mo"])`%; trend p `r fp(dose_trend[["dead_or_dependent_6mo"]])`).
+
+```{r fig-dose, fig.width = 7, fig.height = 2.8, fig.cap = "Percentage of patients with each 14-day event, by heparin dose."}
+dd3 <- data.frame(dose = rep(c("None", "Low", "Medium"), 3),
+                  outcome = rep(c("Recurrent stroke", "Brain bleed", "Major bleed elsewhere"), each = 3),
+                  y = c(dose_tab[, "recurrent_stroke_14d"], dose_tab[, "brain_bleed_14d"], dose_tab[, "major_bleed_14d"]))
+dd3$dose <- factor(dd3$dose, c("None", "Low", "Medium")); dd3$outcome <- factor(dd3$outcome, unique(dd3$outcome))
+ggplot(dd3, aes(outcome, y, fill = dose)) + geom_col(position = position_dodge(0.8), width = 0.74) +
+  geom_text(aes(label = sprintf("%.1f%%", y)), position = position_dodge(0.8), vjust = -0.4, size = 2.8) +
+  scale_fill_manual(values = c(None = GRAY, Low = ORANGE_L, Medium = ORANGE), labels = c("No heparin", "Low dose", "Medium dose")) +
+  scale_y_continuous(limits = c(0, 4.3), labels = function(v) paste0(v, "%")) +
+  labs(x = NULL, y = "Event by 14 days") + theme_rep() + theme(panel.grid.major.x = element_blank())
+```
+
+### Net clinical benefit
+
+**Definition.** Net benefit summarises the 14-day trade-off in one number. For each group we take absolute risk differences between heparin and no heparin, per 1,000 patients treated:
+
+$$\text{net benefit} = (\text{recurrent strokes prevented}) - w_B \times (\text{extra brain bleeds}) - w_M \times (\text{extra major bleeds elsewhere}).$$
+
+A positive value means heparin prevented more harm than it caused. The weights $w_B$ and $w_M$ say how bad a bleed is relative to a recurrent stroke. These events are not equally serious, so no single choice of weights is correct. We therefore report three: equal weights; a brain bleed counted as 1.5 strokes with bleeds elsewhere ignored, a convention from the anticoagulation literature [7]; and a brain bleed counted as 2 strokes with bleeds elsewhere as half a stroke. The data in this trial suggest bleeds were at least as serious as recurrent strokes: at six months, `r f1(ev_sev$deaddep6[1])`% of patients with a recurrent stroke were dead or dependent, compared with `r f1(ev_sev$deaddep6[2])`% after a brain bleed and `r f1(ev_sev$deaddep6[3])`% after a major bleed elsewhere (Table 4).
+
+```{r tab-events}
+ktab(data.frame(`14-day event` = ev_sev$event, Patients = big(ev_sev$n), `Dead at 6 months (%)` = f1(ev_sev$dead6),
+                `Dead or dependent at 6 months (%)` = f1(ev_sev$deaddep6), check.names = FALSE),
+     row.names = FALSE, align = "lrrr",
+     caption = "Six-month outcome of patients who had each 14-day event (all arms combined).")
+```
+
+**Results.** Medium dose produced a net excess of harmful events under every weighting, and its intervals excluded zero each time (Table 5, Figure 4). Low dose was close to neutral: with equal weights it gave `r f1(nw('Low dose')$est)` per 1,000 (bootstrap 95% interval `r f1(nw('Low dose')$lo)` to `r f1(nw('Low dose')$hi)`), an interval that includes zero under every weighting, against `r f1(nw('Medium dose')$est)` (`r f1(nw('Medium dose')$lo)` to `r f1(nw('Medium dose')$hi)`) for medium dose. In patients with AF, heparin prevented the most recurrent strokes (`r f1(nb_tab$prevented[3])` per 1,000) but also caused the most bleeds (`r f1(nb_tab$bleeds_caused[3])` per 1,000). The net was `r f1(nw('AF, any dose')$est)` with equal weights (`r f1(nw('AF, any dose')$lo)` to `r f1(nw('AF, any dose')$hi)`), and every AF interval included zero, so we find no evidence of either net benefit or net harm in AF. In patients without AF, pooling the two doses gave a net of `r f1(nw('No AF, any dose')$est)` with equal weights (`r f1(nw('No AF, any dose')$lo)` to `r f1(nw('No AF, any dose')$hi)`), in line with pooling a roughly neutral low dose with a harmful medium dose. Section 3.3 shows that this AF conclusion depends on how recurrent stroke is defined, which is a reason to hold it loosely. Net benefit covers only the 14-day treatment period. The trial's primary outcome, dead or dependent at six months, is the summary that weights every event by its actual consequences, and it showed no difference (Section 3.2.1).
+
+```{r tab-netw}
+nt <- nbw; nt$val <- paste0(f1(nt$est), " (", f1(nt$lo), ", ", f1(nt$hi), ")")
+nt_w <- reshape(nt[, c("group", "scheme", "val")], idvar = "group", timevar = "scheme", direction = "wide")
+names(nt_w) <- c("Group", names(schemes))
+ktab(nt_w, row.names = FALSE, align = "lrrr",
+     caption = "Net benefit per 1,000 treated (14 days) under three weightings of bleeds relative to recurrent strokes, with bootstrap 95\\% intervals. Negative values mean net harm.")
+```
+
+```{r fig-net, fig.width = 7, fig.height = 3.2, fig.cap = "Net benefit per 1,000 treated over 14 days under three weightings, with bootstrap 95\\% intervals. Negative values mean net harm."}
+np <- nbw; np$group <- factor(np$group, rev(names(nb_groups))); np$scheme <- factor(np$scheme, names(schemes))
+ggplot(np, aes(est, group, colour = scheme)) + geom_vline(xintercept = 0, colour = SOFT, linetype = 2) +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, linewidth = 0.8, position = position_dodge(0.6)) +
+  geom_point(size = 2.2, position = position_dodge(0.6)) +
+  scale_colour_manual(values = c(GRAY, BLUE, ORANGE), guide = guide_legend(reverse = TRUE)) +
+  labs(x = "Net events per 1,000 treated (positive = benefit)", y = NULL) + theme_rep() +
+  theme(panel.grid.major.y = element_blank())
+```
+
+### Heparin's effect looks similar in every subgroup
+
+We asked whether heparin's effect on the primary outcome differed across eight prespecified patient characteristics. Low and medium doses were pooled as "any heparin", because the trial was not large enough to estimate each dose within each subgroup. For each subgroup level we fitted a logistic regression of dead or dependent at six months on heparin and aspirin, giving the odds ratio (OR) for heparin within that level; an OR above 1 means heparin patients did worse. We then tested for a difference between levels with a heparin by subgroup interaction term (likelihood ratio test), adjusting the eight interaction p-values with Holm's method.
+
+The estimates are the main result (Table 6, Figure 5). Every subgroup OR lies between `r f2(min(sg_tab$OR))` and `r f2(max(sg_tab$OR))`, and within each characteristic the confidence intervals overlap heavily. None of the `r nrow(sg_tab)` subgroup levels shows a clear benefit: no upper confidence limit is below 1. In AF the OR was `r f2(sg_tab$OR[sg_tab$level == "AF"])` (95% CI `r f2(sg_tab$lo[sg_tab$level == "AF"])` to `r f2(sg_tab$hi[sg_tab$level == "AF"])`), interaction p `r fp(sg_ptab["sg_af", "p_interaction"])`. The one unadjusted interaction p-value below 0.05, for systolic blood pressure (p `r fp(sg_ptab["sg_sbp", "p_interaction"])`, Holm-adjusted `r f2(sg_ptab["sg_sbp", "p_holm"])`), points towards harm rather than benefit: heparin patients did somewhat worse when systolic pressure was 140 or lower (OR `r f2(sg_tab$OR[sg_tab$level == "SBP <=140"])`, 95% CI `r f2(sg_tab$lo[sg_tab$level == "SBP <=140"])` to `r f2(sg_tab$hi[sg_tab$level == "SBP <=140"])`). It does not survive adjustment, and we treat it as a chance finding. These results give no evidence that any of these groups benefits. The CT subgroup is restricted to the `r big(sum(!is.na(d$sg_ct)))` patients scanned before randomisation, so that "no visible infarct" means a negative scan rather than no scan. These results do not prove that no group benefits: interaction tests have much less power than tests of an overall effect, so moderate differences could be missed.
+
+```{r tab-subgroups}
+st <- do.call(rbind, lapply(names(subgroups), function(g) { r <- sg_tab[sg_tab$subgroup == subgroups[[g]], ]
+  data.frame(Subgroup = subgroups[[g]],
+             `Heparin OR (95% CI) in each level` = paste0(r$level, ": ", f2(r$OR), " (", f2(r$lo), ", ", f2(r$hi), ")", collapse = "; "),
+             `Interaction p` = f3(sg_ptab[g, "p_interaction"]), `Holm-adjusted p` = f3(sg_ptab[g, "p_holm"]), check.names = FALSE) }))
+st[[2]] <- gsub("<=", "$\\le$", gsub(">", "$>$", st[[2]], fixed = TRUE), fixed = TRUE)
+names(st)[2] <- "Heparin OR (95\\% CI) in each level"
+ktab(st, row.names = FALSE, escape = FALSE, widths = c("3cm", "9.5cm", "1.6cm", "1.6cm"),
+      caption = "Heparin (low and medium doses pooled) odds ratio for dead or dependent at six months within each subgroup level (adjusted for aspirin), with the interaction test for a difference between levels.")
+```
+
+```{r fig-subgroups, fig.width = 6, fig.height = 5.6, fig.cap = "Odds ratio for dead or dependent at six months, any heparin (doses pooled) versus none, within each subgroup level (95\\% CI, adjusted for aspirin). Headings give the interaction p-value."}
+sg <- sg_tab
+sg$label <- paste0(sg$level, " (n = ", big(sg$n), ")")
+sg$head <- paste0(sg$subgroup, ", p = ", f2(sg_ptab$p_interaction[match(sg$subgroup, sg_ptab$subgroup)]))
+gi <- match(sg$subgroup, unique(sg$subgroup)); sg$y <- -(seq_len(nrow(sg)) + 1.6 * gi)
+heads <- do.call(rbind, lapply(unique(sg$subgroup), function(s) data.frame(head = sg$head[sg$subgroup == s][1], y = max(sg$y[sg$subgroup == s]) + 1.05)))
+ggplot(sg, aes(OR, y)) + geom_vline(xintercept = 1, colour = SOFT, linetype = 2) +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, linewidth = 0.7, colour = INK) + geom_point(size = 1.8, colour = INK) +
+  geom_text(aes(x = 0.5, label = label), hjust = 0, size = 2.7) +
+  geom_text(data = heads, aes(x = 0.5, y = y, label = head), hjust = 0, size = 2.7, fontface = "bold", colour = SOFT) +
+  scale_x_log10(breaks = c(0.8, 1, 1.25, 1.5), limits = c(0.5, 1.6)) + scale_y_continuous(breaks = NULL) +
+  labs(x = "Odds ratio, heparin versus none (log scale)", y = NULL) + theme_rep(9)
+```
+
+**How often does chance produce a "significant" subgroup?** To show why the adjustment matters, we ran the same interaction test on `r R$lottery_n` splits of the patients that cannot plausibly modify heparin's effect: each weekday of randomisation versus the rest, each of the 20 largest countries versus the rest, three arithmetic splits of hospital and patient ID numbers, and 70 random coin flips. `r R$lottery_sig` of the `r R$lottery_n` gave p < 0.05, in line with the 5 expected by chance, and the smallest was p = `r f3(R$lottery_min_p)`, smaller than any real subgroup's. None remained significant after Bonferroni or false discovery rate adjustment (Figure 6). Our best real subgroup result is therefore no stronger than what meaningless splits produce. This is an illustration of the false positive rate, not an estimate of any treatment effect.
+
+```{r fig-lottery, fig.width = 7, fig.height = 2.6, fig.cap = "Interaction p-values for 100 meaningless splits, sorted. Orange line: p = 0.05. Blue line: Bonferroni threshold 0.05/100."}
+lt <- data.frame(p = sort(lot), rank = seq_along(lot))
+ggplot(lt, aes(rank, -log10(p))) + geom_hline(yintercept = -log10(0.05), colour = ORANGE) +
+  geom_hline(yintercept = -log10(0.05 / 100), colour = BLUE) + geom_point(aes(colour = p < 0.05), size = 1.6) +
+  scale_colour_manual(values = c(`TRUE` = ORANGE, `FALSE` = GRAY), guide = "none") +
+  labs(x = "Splits, sorted by p-value", y = expression(-log[10](p))) + theme_rep()
+```
+
+### Survival: no clear difference at six months
+
+```{r km-numbers}
+kt <- R$km_table; kv <- function(dose, day) kt[kt$dose == dose & kt$day == day, ]
+kdiff <- function(dose) { a <- kv(dose, 180); b <- kv("None", 180); dlt <- a$surv - b$surv; se <- sqrt(a$se^2 + b$se^2)
+  c(est = dlt, lo = dlt - 1.96 * se, hi = dlt + 1.96 * se) }
+kdm <- kdiff("Medium"); kdl <- kdiff("Low")
+```
+
+Kaplan-Meier estimates of survival to 180 days were `r f1(kv("None", 180)$surv)`% with no heparin, `r f1(kv("Low", 180)$surv)`% on low dose and `r f1(kv("Medium", 180)$surv)`% on medium dose (Figure 7). Compared with no heparin, survival at 180 days differed by `r f1(kdl[["est"]])` percentage points on low dose (95% CI `r f1(kdl[["lo"]])` to `r f1(kdl[["hi"]])`) and `r f1(kdm[["est"]])` points on medium dose (`r f1(kdm[["lo"]])` to `r f1(kdm[["hi"]])`). Both intervals include zero. The log-rank test did not detect a difference between the three curves (p `r fp(R$logrank_p3)`; medium dose versus none, p `r fp(R$logrank_p_med)`).
+
+A Cox model adjusted for aspirin, age and consciousness gave a hazard ratio for medium dose versus none of `r ci(R$cox[2, 1], R$cox[2, 2], R$cox[2, 3])`, p `r fp(R$cox_p[2])`, and for low dose `r ci(R$cox[1, 1], R$cox[1, 2], R$cox[1, 3])`. We give this single hazard ratio little weight, because its proportional hazards assumption failed.
+
+The `cox.zph` test for heparin dose rejected proportional hazards (p `r fp(R$zph["hep_f", "p"])`; Appendix B). Estimating the effect separately before and after day 14, the medium-dose hazard ratio was `r ci(pw$HR[3], pw$lo[3], pw$hi[3])` during the 14 days of treatment and `r ci(pw$HR[4], pw$lo[4], pw$hi[4])` in days 15 to 180. We chose this split after seeing the assumption check, so it describes when the curves separate rather than testing a mechanism. Taken together, survival at six months did not differ clearly by dose. The later separation on medium dose is a pattern worth noting, not a finding we can claim.
+
+```{r fig-km, fig.width = 6.5, fig.height = 3, fig.cap = "Kaplan-Meier survival by heparin dose to 180 days. Survivors are censored at their last follow-up."}
+kd <- data.frame(t = km_fit$time, s = km_fit$surv, g = rep(c("No heparin", "Low dose", "Medium dose"), km_fit$strata))
+kd <- rbind(data.frame(t = 0, s = 1, g = c("No heparin", "Low dose", "Medium dose")), kd)
+kd <- kd[kd$t <= 180, ]; kd$g <- factor(kd$g, c("No heparin", "Low dose", "Medium dose"))
+ggplot(kd, aes(t, s, colour = g)) + geom_step(linewidth = 0.8) +
+  scale_colour_manual(values = c(`No heparin` = GRAY, `Low dose` = ORANGE_L, `Medium dose` = ORANGE)) +
+  scale_y_continuous(limits = c(0.75, 1), labels = function(v) paste0(round(100 * v), "%")) +
+  scale_x_continuous(breaks = c(0, 14, 60, 120, 180)) + labs(x = "Days after randomisation", y = "Alive") + theme_rep()
+```
+
+### Prognostic model: severity predicts outcome
+
+This model is for prediction, not for estimating treatment effects. A LASSO logistic model for the primary outcome, with the penalty chosen by 10-fold cross-validated AUC (one standard error rule), kept `r R$lasso$n_kept` of `r R$lasso$n_inputs` candidate inputs, almost all measures of stroke severity (strongest: level of consciousness, leg weakness, visuospatial problems, age; Appendix B). On `r big(R$lasso$n_test)` patients from `r R$lasso$n_hosp_test` hospitals not used in training, its AUC was `r f3(R$lasso$auc_lasso)`, similar to a full logistic regression with all inputs (`r f3(R$lasso$auc_glm)`) and to the trialists' published score (`r f3(R$lasso$auc_trialists)`), and better than age alone (`r f3(R$lasso$auc_age)`). LASSO coefficients are shrunk towards zero and come without standard errors or p-values, so we use them only to rank predictors. The model did not select heparin or aspirin, which tells us that treatment allocation adds little to predicting an individual's outcome; it is not evidence about whether heparin works, which comes from the randomised comparisons above.
+
+## Sensitivity analyses
+
+The six-month risk ratio stayed between `r f2(min(rob_tab$dead_or_dependent_6mo.RR))` and `r f2(max(rob_tab$dead_or_dependent_6mo.RR))` when we restricted to patients with a confirmed ischaemic stroke, excluded the pilot phase, required a CT scan before randomisation, or analysed per protocol (Table 7). The per-protocol analysis shrank the brain bleed risk ratio from `r f2(rob_tab[1, "brain_bleed_14d.RR"])` to `r f2(rob_tab[4, "brain_bleed_14d.RR"])`. A plausible explanation is that patients who bled had heparin stopped and so dropped out of the compliant heparin group; we did not verify this directly, but it is the kind of selection that makes per-protocol comparisons unreliable, and intention to treat remains the primary analysis. Grouping patients by fifth of baseline predicted risk also showed no clear pattern: the absolute differences in Appendix C have no consistent direction, and a likelihood ratio test of whether heparin's odds ratio differed across the fifths gave p `r fp(R$risk_interaction_p)`.
+
+**Definition of recurrent stroke.** Counting only recurrences confirmed as ischaemic (`ISC14`), heparin's risk ratio was almost the same (`r ci(isc_eff[["RR"]], isc_eff[["RR_lo"]], isc_eff[["RR_hi"]])`), but the absolute benefit was smaller (`r f1(-isc_eff[["per1000"]])` versus `r f1(-h("Recurrent stroke")$per1000)` prevented per 1,000), because recurrences of unknown type are left out. Net benefit is built on absolute differences, so it moves (Table 8). Medium dose is clearly harmful on both definitions. In AF, the narrower definition gives a net of `r f1(nb_isc$est[3])` per 1,000 with an interval just below zero, while the trial's definition gives `r f1(nw('AF, any dose')$est)` with an interval that includes zero. A reasonable coding choice is enough to move the AF result across the line between "net harm" and "no evidence either way", so neither reading should be relied on.
+
+```{r tab-rob}
+rt <- data.frame(Analysis = rob_tab$analysis, Patients = big(rob_tab$n),
+                 `Recurrent stroke` = f2(rob_tab$recurrent_stroke_14d.RR),
+                 `Brain bleed` = f2(rob_tab$brain_bleed_14d.RR),
+                 `Dead or dependent` = f2(rob_tab$dead_or_dependent_6mo.RR), check.names = FALSE)
+ktab(rt, row.names = FALSE, align = "lrrrr",
+      caption = "Heparin versus none: risk ratios under alternative patient sets.", widths = c("6.2cm", NA, "2.6cm", "2cm", "2.4cm"))
+```
+
+```{r tab-def}
+ktab(data.frame(Group = nb_isc$group,
+                `Trial definition (ischaemic or unknown type)` = sapply(nb_isc$group, function(g) paste0(f1(nw(g)$est), " (", f1(nw(g)$lo), ", ", f1(nw(g)$hi), ")")),
+                `Confirmed ischaemic only` = paste0(f1(nb_isc$est), " (", f1(nb_isc$lo), ", ", f1(nb_isc$hi), ")"), check.names = FALSE),
+     row.names = FALSE, align = "lrr",
+     caption = "Net benefit per 1,000 treated (equal weights, bootstrap 95\\% intervals) under two definitions of recurrent stroke.")
+```
+
+# Discussion
+
+## Significance of results
+
+In this trial, heparin's two effects pulled in opposite directions. It prevented about `r round(-h("Recurrent stroke")$per1000)` recurrent strokes per 1,000 patients and caused about `r round(h("Brain bleed")$per1000 + h("Major bleed elsewhere")$per1000)` brain or major bleeds, and the six-month outcome was unchanged (RR `r f2(h("Dead or dependent, 6 months")$RR)`, 95% CI `r f2(h("Dead or dependent, 6 months")$RR_lo)` to `r f2(h("Dead or dependent, 6 months")$RR_hi)`). Bleeding rose clearly with dose, and medium dose produced a net excess of harmful events within 14 days, whichever way bleeds were weighted against strokes. We found no evidence that any of the subgroups we examined benefited, and the subgroup lottery showed that our one nominally significant interaction is the size of result chance produces. Survival at six months did not differ clearly by dose.
+
+Our results support "no evidence of benefit from heparin, overall or in the subgroups examined" and "a net excess of harmful events on medium dose." In AF we found no evidence of net benefit or net harm, and that conclusion was sensitive both to how bleeds are weighted against strokes, which is a clinical judgement, and to how recurrent stroke is defined. Our results do not show that heparin helps no one: a null interaction test is weak evidence of no difference, and we did not examine every possible group. Our reproduction of the published aspirin and heparin results (Section 3.2.1) validates the data pipeline; the multiplicity illustration, risk-based analysis, prognostic model and survival checks are our additions.
+
+## Limitations of the analysis and data
+
+(1) The trial was open label: there was no placebo, and clinicians who knew the allocation reported 14-day events. (2) A CT scan was not required before randomisation, so some patients had a bleed rather than a clot at entry, and a third had no scan, so the CT subgroup covers scanned patients only; restricting to scanned patients did not change the conclusions. (3) Six-month status is unknown for `r sum(is.na(d$dead_or_dependent_6mo))` patients, and AF is missing for the pilot phase. (4) Severity is measured coarsely (three levels of consciousness, no stroke severity scale). (5) Subgroup and interaction tests are underpowered. (6) Net benefit depends on how bleeds are weighted against strokes and on how recurrent stroke is defined, and covers 14 days only; we reported a range of weights and both definitions. (7) Stroke care has changed since the 1990s, so absolute risks would differ today.
+
+## Other insights
+
+Four methodological lessons from this dataset apply well beyond heparin. First, observational comparisons inside a trial can mislead: patients treated earliest did worst only because they were the sickest (Section 3.1.2), which is why treatment conclusions rest on the randomised comparisons. Second, per-protocol analysis showed much less bleeding harm than intention to treat, plausibly because patients who bled had heparin stopped (Section 3.3); intention to treat avoids this kind of selection. Third, an absolute summary such as net benefit can be sensitive to endpoint definitions that barely move a risk ratio (Section 3.3). Fourth, searching across subgroups produces nominally significant results by chance: the same test on 100 meaningless splits gave `r R$lottery_sig` "significant" results, one smaller than any real subgroup's (Section 3.2.4), so subgroup claims need multiplicity adjustment and replication. We also saw large differences in outcome between countries that baseline risk does not explain (Appendix C); they do not affect the randomised comparisons but would matter for anyone comparing hospitals or countries with these data.
+
+For acute ischaemic stroke, the data give no reason to expect benefit from routine heparin at these doses. Two extensions stay within the methods of this course. First, the six-month outcome has four ordered levels; a proportional odds (cumulative logit) model (Lecture 8) would use all of them rather than collapsing to dead or dependent. Second, patients are clustered in `r R$hospitals` hospitals; a model with a random hospital effect (Lecture 6) would account for that clustering in the standard errors.
+
+# References
+
+1. Sandercock PAG, Niewada M, Czlonkowska A. The International Stroke Trial database. *Trials* 2011;12:101.
+2. Sandercock P, Niewada M, Czlonkowska A. International Stroke Trial database (version 2). University of Edinburgh, 2011. doi:10.7488/ds/104.
+3. International Stroke Trial Collaborative Group. The International Stroke Trial (IST): a randomised trial of aspirin, subcutaneous heparin, both, or neither among 19,435 patients with acute ischaemic stroke. *Lancet* 1997;349:1569-81.
+4. Rothwell PM. Subgroup analysis in randomised controlled trials: importance, indications, and interpretation. *Lancet* 2005;365:176-86.
+5. Tibshirani R. Regression shrinkage and selection via the lasso. *J R Stat Soc B* 1996;58:267-88.
+6. Therneau TM, Grambsch PM. *Modeling Survival Data: Extending the Cox Model.* Springer, 2000.
+7. Singer DE, Chang Y, Fang MC, et al. The net clinical benefit of warfarin anticoagulation in atrial fibrillation. *Ann Intern Med* 2009;151:297-305.
+8. Moher D, Hopewell S, Schulz KF, et al. CONSORT 2010 explanation and elaboration. *BMJ* 2010;340:c869.
+
+\newpage
+
+# Appendix {-}
+
+## A. Additional exploratory analysis {-}
+
+```{r app-arms}
+ac <- matrix(unlist(R$arm_counts), nrow = 2, dimnames = list(c("Aspirin", "No aspirin"), c("None", "Low", "Medium")))
+ac <- ac[, c("None", "Low", "Medium")]
+ktab(data.frame(Aspirin = rownames(ac), big(ac), check.names = FALSE), row.names = FALSE,
+      caption = "Patients per arm of the 2 by 3 factorial design (columns: heparin dose).")
+```
+
+```{r app-prog}
+pt <- data.frame(Variable = base_vars, `Median (dead / dependent / not recovered / recovered)` =
+                   apply(R$prognosis_medians, 2, function(x) paste(round(x, 2), collapse = " / ")),
+                 ANOVA = ifelse(prog[, "anova"] < 0.001, "< 0.001", f3(prog[, "anova"])),
+                 Welch = ifelse(prog[, "welch"] < 0.001, "< 0.001", f3(prog[, "welch"])),
+                 `Kruskal-Wallis` = ifelse(prog[, "kruskal"] < 0.001, "< 0.001", f3(prog[, "kruskal"])), check.names = FALSE)
+ktab(pt, row.names = FALSE,
+      caption = "Baseline variables by six-month outcome group (medians) with three tests of difference.", widths = c("3.6cm", "5.2cm", NA, NA, NA))
+```
+
+```{r app-delay}
+ktab(data.frame(`Hours to randomisation` = c("0-6", "7-12", "13-24", "25-48"),
+                 `Dead or dependent (%)` = f1(R$dd_by_delay), `Drowsy or unconscious at entry (%)` = f1(R$consc_by_delay),
+                 check.names = FALSE), row.names = FALSE,
+      caption = "Earlier randomisation goes with worse outcomes because earlier patients were sicker (confounding by severity).")
+```
+
+```{r app-threetests}
+bt <- data.frame(Variable = base_vars, ANOVA = f3(bal[, "anova"]), Welch = f3(bal[, "welch"]),
+                 `Kruskal-Wallis` = f3(bal[, "kruskal"]), check.names = FALSE)
+ktab(bt, row.names = FALSE,
+      caption = paste0("Baseline comparison across the six arms with three tests (p-values), for completeness. Binary variables (chi-squared): female ",
+                       f2(R$balance_bin[["female"]]), ", AF ", f2(R$balance_bin[["af"]]), ", not fully alert ", f3(R$balance_bin[["consciousness"]]),
+                       ", CT before entry ", f2(R$balance_bin[["ct_before"]]), ". One of eight p-values below 0.05 is in line with chance."))
+```
+
+## B. Diagnostics {-}
+
+```{r app-shapiro}
+ktab(data.frame(Variable = base_vars, `Shapiro-Wilk p (residuals, n = 5,000 sample)` = ifelse(bal[, "normal_p"] < 0.001, "< 0.001", f3(bal[, "normal_p"])),
+                 `Levene p` = f3(bal[, "levene"]), check.names = FALSE), row.names = FALSE,
+      caption = "Assumption checks for the balance ANOVAs.")
+```
+
+```{r app-zph}
+zt <- R$zph
+ktab(data.frame(Term = c("Heparin dose", "Aspirin", "Age", "Consciousness", "Global"),
+                 `Chi-squared` = f2(zt[, "chisq"]), df = zt[, "df"], p = ifelse(zt[, "p"] < 0.001, "< 0.001", f3(zt[, "p"])),
+                 check.names = FALSE), row.names = FALSE,
+      caption = "Proportional hazards check (cox.zph, Schoenfeld residuals) for the Cox model. Age and consciousness also show non-proportional hazards; they are adjustment variables, and the heparin estimates were similar when follow-up was split at day 14.")
+```
+
+```{r app-pw}
+ktab(data.frame(Comparison = c("Low vs none, days 0-14", "Low vs none, days 15-180", "Medium vs none, days 0-14", "Medium vs none, days 15-180"),
+                 `Hazard ratio (95% CI)` = paste0(f2(pw$HR), " (", f2(pw$lo), ", ", f2(pw$hi), ")"),
+                 p = ifelse(pw$p < 0.001, "< 0.001", f3(pw$p)), check.names = FALSE),
+      row.names = FALSE,
+      caption = "Cox model with the heparin effect estimated separately before and after day 14 (adjusted for aspirin, age and consciousness). The split was chosen after the proportional hazards check, so p-values are descriptive.")
+```
+
+```{r app-lasso}
+ct <- coef_tab[coef_tab$coef != 0, ]
+ct$or <- ifelse(ct$variable == "age", exp(10 * ct$coef), ct$odds_ratio)
+nice <- c(consciousness = "Consciousness (per level)", def_leg = "Leg weakness", def_visuospatial = "Visuospatial disorder",
+          def_visuospatial_missing = "Visuospatial: can't assess", ct_before = "CT before entry",
+          def_hemianopia_missing = "Hemianopia: can't assess", def_hemianopia = "Hemianopia",
+          stroke_typeTACS = "Total anterior circulation stroke", female = "Female", def_arm = "Arm weakness",
+          def_face = "Face weakness", def_dysphasia = "Speech problem", af = "Atrial fibrillation",
+          infarct_on_ct = "Infarct visible on CT", age = "Age (per 10 years)")
+ct$label <- ifelse(is.na(nice[ct$variable]), ct$variable, nice[ct$variable])
+ktab(data.frame(Variable = ct$label, `Odds ratio` = f2(ct$or), check.names = FALSE), row.names = FALSE,
+      caption = "Variables kept by the LASSO model (odds ratios; age per 10 years). Aspirin and heparin were not kept.")
+ktab(data.frame(Decile = 1:10, `Mean predicted` = f3(R$calibration$pred), Observed = f3(R$calibration$obs), check.names = FALSE), row.names = FALSE,
+      caption = "LASSO calibration on the held-out hospitals, by decile of predicted risk.")
+```
+
+## C. Supplementary results {-}
+
+```{r app-risk}
+rk <- R$risk_tab
+ktab(data.frame(Fifth = rk$fifth, `Mean predicted risk (%)` = f1(rk$mean_pred),
+                 `Heparin minus none per 1,000 (95% CI)` = paste0(f1(rk$per1000), " (", f1(rk$per1000_lo), ", ", f1(rk$per1000_hi), ")"),
+                 check.names = FALSE), row.names = FALSE,
+      caption = paste0("Heparin effect on dead or dependent at six months by fifth of baseline predicted risk (absolute differences). The interaction test is on the odds-ratio scale (likelihood ratio test): p = ", f2(R$risk_interaction_p), "."))
+```
+
+```{r app-af}
+afd <- R$af_detail
+lab <- c(recurrent_stroke_14d = "Recurrent stroke", brain_bleed_14d = "Brain bleed",
+         major_bleed_14d = "Major bleed elsewhere", dead_or_dependent_6mo = "Dead or dependent, 6 months")
+ktab(data.frame(Group = ifelse(afd$af == 1, "AF", "No AF"), Outcome = lab[afd$outcome],
+                 `Heparin %` = f2(afd$p_trt), `None %` = f2(afd$p_ctl),
+                 `Risk ratio (95% CI)` = paste0(f2(afd$RR), " (", f2(afd$RR_lo), ", ", f2(afd$RR_hi), ")"), check.names = FALSE),
+      row.names = FALSE, caption = "Heparin effects by atrial fibrillation status.")
+```
+
+```{r app-country}
+cn <- R$country
+ktab(data.frame(Country = cn$country, Patients = big(cn$n), `Dead at 6 months (%)` = f1(cn$dead6),
+                 `Dead or dependent, observed (%)` = f1(cn$deaddep6), `Expected from case mix (%)` = f1(cn$predicted),
+                 `Difference` = f1(cn$excess), check.names = FALSE), row.names = FALSE,
+      caption = "Outcomes by country (12 largest), observed versus predicted from baseline risk. Descriptive only: we did not test explanations, and because randomisation was within country these differences do not bias the treatment comparisons.")
+```
+
+## D. Materials considered {-}
+
+**Datasets considered.** Before choosing the IST we considered (i) NHANES survey data, set aside because treatment use there is observational, so treatment effects would be confounded; and (ii) independent laboratory test results for research peptides, set aside because they contain no patient outcomes. The IST offered a large randomised comparison with public patient-level data and documented outcomes.
+
+**Documentation used.** The IST database paper and variable list [1, 2], the trial's primary publication [3], and the version 2 commentary distributed with the data (notes on corrected values and the pilot-phase coding).
+
+**Analyses considered and not pursued.** We considered a two-model approach predicting each patient's clot risk and bleed risk separately, causal forests for individual treatment effects, and competing-risks survival models separating deaths from bleeding and from the stroke itself. We set these aside as beyond the scope of the course and of what the data can support (for example, the trial records cause of death only coarsely), and kept the analysis focused on the randomised comparisons.
+
+## E. Reproducibility and code {-}
+
+To reproduce every number in this report, open `Group21_Heparin_Report.Rmd` in RStudio (or VS Code) and knit it, or run `rmarkdown::render("Group21_Heparin_Report.Rmd")`. The code downloads the data from https://raw.githubusercontent.com/ckkummer/ADA_Project/main/IST_corrected.csv (or uses a local `IST_corrected.csv` in the same folder), recomputes all results, and writes the tables and a `results.json` file to `output/`. Random steps use fixed seeds (2026, 1, 7, 11 and 12), so the bootstrap intervals, the subgroup lottery and the LASSO hospital split reproduce exactly. The full code follows.
+
+```{r ref.label = setdiff(knitr::all_labels(), c("knitr-setup", "methods-table")), echo = TRUE, eval = FALSE, size = "scriptsize"}
+```
+
+```{r session}
+cat("R version:", R.version.string, "\n")
+cat("Packages:", paste(sapply(c("survival", "glmnet", "car", "ggplot2", "knitr", "rmarkdown"),
+                              function(p) paste(p, packageVersion(p))), collapse = ", "), "\n")
+```
