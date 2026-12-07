@@ -1,7 +1,7 @@
 ---
 title: "Does Heparin Help Anyone? Benefits, Bleeds and Subgroups in the International Stroke Trial"
 subtitle: "Advanced Data Analysis, Fall 2026: Final Project Report"
-author: "Group 21: Clarity Kummer, Fehmeen Tariq, Jordan [surname]"
+author: "Group 21: Clarity Kummer, Fehmeen Tariq, Jordan Shuhandler"
 date: "December 7, 2026"
 output:
   pdf_document:
@@ -656,7 +656,7 @@ ggplot(dd3, aes(outcome, y, fill = dose)) + geom_col(position = position_dodge(0
 
 ### Net clinical benefit
 
-**Definition.** Net benefit summarises the 14-day trade-off in one number. For each group we take absolute risk differences between heparin and no heparin, per 1,000 patients treated:
+**Definition.** Net benefit summarises the 14-day trade-off in one number. We adapt the net clinical benefit framework of Singer et al. [7]; the equal and 2×/0.5× weightings are our own sensitivity choices. For each group we take absolute risk differences between heparin and no heparin, per 1,000 patients treated:
 
 $$\text{net benefit} = (\text{recurrent strokes prevented}) - w_B \times (\text{extra brain bleeds}) - w_M \times (\text{extra major bleeds elsewhere}).$$
 
